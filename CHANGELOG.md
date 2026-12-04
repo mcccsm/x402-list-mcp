@@ -3,6 +3,41 @@
 All notable changes to `x402-list-mcp` are recorded here. This project follows semantic
 versioning: while the major version is 0, a minor bump may carry a breaking change.
 
+## 0.6.0 - 2026-12-04
+
+No tool was renamed or removed, and no input parameter changed. Every new field is passed through
+from the public API only when the API serves it.
+
+### Added: full network names
+
+- `x402_search_services` (compact) passes through `network_names` from the API when it is served: the full names (e.g. Base, Solana), index-aligned with `networks`, which keeps its short labels (BSE, SOL). The full service object of `x402_get_service` carries the same field at service and endpoint level. Nothing is removed or renamed.
+
+### Added: payout address in review
+
+- `x402_get_service` passes through `endpoints[].pay_to_divergence` from the API: set when the live 402 asks to be paid at a different address than `pricing[].pay_to` and the change is still in review, with the listed and the live address and, per network and asset, `observed_since`, plus `last_observed_at`. `pricing[].pay_to` keeps the reviewed address.
+- When any endpoint diverges, the response adds a top-level `warnings` list, one sentence per address change, and the field notes describe both. The `x402_get_service` tool description mentions both fields.
+
+### Added: payout address history
+
+- When the API serves `pay_to_changes` (the payout address changes the listing applied), the `units` map of `x402_get_service` describes it: `previous_pay_tos`, `pay_to`, `since`, `applied_at`, `applied_by` and `endpoint_count`.
+
+### Changed: hosted server only
+
+Both changes below act only when the hosted server's own settings are present, as on `mcp.x402-list.com`. The npm package run on your own machine still sends nothing extra.
+
+- Usage events (sent only when `PUBLIC_RYBBIT_SITE_ID` and `RYBBIT_API_KEY` are both set) now also record the name and version the calling program declares in the MCP `initialize` handshake, the transport (`http` or `stdio`) and the program name from the HTTP User-Agent, without version. Each value keeps only letters, digits, `.`, `-` and `/`, at most 40 characters. No IP address is recorded. With a slug, `x402_get_service` and `x402_check_health` also record whether the slug exists in the catalog.
+- When `SEARCH_REGISTER_MCP_KEY` is set, `x402_search_services` and `x402_find_best_service` send the x402-list API two headers, the tool name and that key, so the directory counts those searches as coming from the hosted MCP server. Nothing about the caller is forwarded.
+
+### Changed: dependencies
+
+- `@modelcontextprotocol/sdk` 1.29.0 -> 1.32.1 and `zod` 3.25.76 -> 4.6.6. The versions pinned by 0.5.3 are covered by published security advisories (four high and two moderate on the SDK, one high on zod); the new versions are outside all of them.
+- The lockfile (used by the Docker image, not shipped in the npm package) also moves `body-parser` 2.3.0 -> 2.4.0, `cross-spawn` 7.0.6 -> 7.1.0 and `qs` 6.16.0 -> 6.16.1.
+
+### Documentation
+
+- README and SKILL.md: new "Contact and support" section.
+- SKILL.md: new "Setup" section on how to connect the MCP server, and the public REST API to use without it.
+
 ## 0.5.3 - 2026-10-10
 
 ### Changed: service traction fields

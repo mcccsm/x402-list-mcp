@@ -5,6 +5,15 @@ description: Discover x402 payment services and on-chain-verified facilitator se
 
 # x402-list
 
+## Setup
+
+This skill works best with the x402-list MCP server connected:
+
+- Hosted, no install: add the Streamable HTTP server `https://mcp.x402-list.com/mcp`.
+- Local: run `npx -y x402-list-mcp` (Node.js 20 or newer) as a stdio MCP server.
+
+Without MCP, the same data is on the public REST API, with no key: `GET https://x402-list.com/api/v1/services?q=<query>`, `GET https://x402-list.com/api/v1/services/<slug>`, `GET https://x402-list.com/api/v1/best?q=<need>`, `GET https://x402-list.com/api/v1/facilitators`. Each IP gets 2,000 free GET requests per UTC day across `/api/v1/*`; beyond that each request costs $0.01 USDC via x402 on Base. Full reference: https://x402-list.com/api
+
 ## What x402-list is
 
 x402-list is a directory of services that accept x402 payments. Its distinctive, defensible data is **on-chain-verified settlement volume per facilitator**, not self-reported figures. Listed services are continuously health-monitored for uptime, response time, and live status. This MCP server is a read-only wrapper over the public x402-list API; it needs no API key.
@@ -16,7 +25,7 @@ x402-list is a directory of services that accept x402 payments. Its distinctive,
 ## Tool guide (when to use each)
 
 - `x402_search_services`: find and filter services by free-text query, category, network, and status; sort by newest, uptime, cheapest, or endpoint count. Start here for discovery. Add `signable: true` when you intend to pay with a standard x402 client and want only services whose last observed 402 envelope carries the EIP-712 domain parameters needed to sign (`signable: false` returns the opposite set; a service whose latest assessment has not measured that check matches neither value, so omit the parameter to see it).
-- `x402_get_service`: deep-dive one service by slug. Returns every endpoint, per-endpoint USD pricing, uptime windows (24h/7d/30d/90d), accepted networks, and the settlement asset.
+- `x402_get_service`: deep-dive one service by slug. Returns every endpoint, per-endpoint USD pricing, uptime windows (24h/7d/30d/90d), accepted networks, and the settlement asset. When an endpoint's live 402 asks to be paid at an address the listing has not reviewed yet, the response adds top-level `warnings` and `endpoints[].pay_to_divergence`; `pricing[].pay_to` keeps the reviewed address until the change is approved.
 - `x402_find_best_service`: get a ranked recommendation for a need, computed server-side (GET /api/v1/best). Ranks mostly by reliability, x402 compliance and price (status, verified, uptime_24h, response time, USD price), filtered by category and network, with a small (~10%) weight on per-service on-chain traction (settlement volume, tx count, unique buyers - a conservative undercount). Traction never dominates; a shared payout has only its VOLUME attributed pro-quota (counts stay whole operator-level integers), and an unmeasured-network service, or a shared member whose probe is failing, carries no traction term at all. The response carries `ranking_version`, **3** today, plus a `units` map with every scoring caveat in full; scores stored under an earlier generation are NOT comparable with these, because the math moved twice. Generation 2 introduced the compliance cap: the compliance term is the share of deterministic conformance checks the service passes, capped at 0.6 (the floor of the C band) when at least one of its EVM routes is missing the EIP-712 domain parameters a standard x402 client needs in order to sign a payment, which is a fact about the envelope on the wire and not a judgement on the merit of the service. Generation 3 added the anti-wash rules on the traction term: an absolute $10 floor on 30d settlement volume, under which the term scores 0 because sub-floor volume is indistinguishable from dust and must not move rank; a discount on a payout concentrated in one buyer, up to half the traction term when a single buyer accounts for all of it, since one buyer is one relationship and not broad demand; and a 0 term, instead of a renormalization, for a service that publishes no mappable payTo, so hiding the payout address no longer beats having a measured one.
 - `x402_check_health`: live status. With no slug, a directory-wide snapshot (online/degraded/offline/unknown counts plus per-service status). With a slug, that service's status, uptime windows, response time, consecutive failures, and recent daily uptime snapshots.
 - `x402_facilitator_volumes`: the headline metric. Per-facilitator settlement volume (24h/7d/30d/all) in USD, transaction counts, and an `on-chain` vs `listed` verification flag. Optional daily timeseries and per-chain breakdown.
@@ -26,6 +35,14 @@ x402-list is a directory of services that accept x402 payments. Its distinctive,
 ## The honesty guard
 
 Keep two on-chain signals distinct. **Facilitator volume** (`x402_facilitator_volumes`) is aggregated per facilitator and is the headline metric. **Per-service traction** (the `traction` block on a service, and a ~10% weight inside `x402_find_best_service`) is measured over that service's own payTo via recognized settlers and is a deliberate **conservative undercount** - never an upper bound, never an estimate. When a payTo is shared across services (`shared_payout: true`), only settlement VOLUME is attributed pro-quota, the operator-level volume over that address divided across the services sharing it, which is a declared convention and not an individually observed measure, while transaction count and unique buyers stay whole operator-level integers, never fractional; when a service sits on a network we do not measure, or is a shared-payout member whose probe has been failing, it carries no traction term at all and the other weights are renormalized over it. Do not present shared, pro-quota or unmeasured volume as a single service's revenue. If asked "which service does the most volume", show the measured `traction` where it exists, flag the undercount and any shared/unmeasured caveat, and offer facilitator volumes (via `x402_facilitator_volumes`) for the ecosystem aggregate.
+
+## Contact and support
+
+Start at [x402-list.com/contact](https://x402-list.com/contact) for the contact rule. The public email is info@x402-list.com. Privacy, security, listing removals without proof of ownership, incorrect data and directory disputes, existing payment recovery or refunds (include the transaction hash if available), sponsor bookings and quotes, notification opt-outs and disputes, follow-up on an existing ticket, and press or reuse agreements are free by email. You can reply to a notification to opt out or dispute it. For ticket follow-up, reply with `Ticket #N` for the same problem; no new ticket is needed.
+
+For individual help using the directory, the API, or understanding results, see [x402-list.com/support](https://x402-list.com/support). Open a paid ticket through `POST /api/v1/tickets` using a separate HTTP/x402-capable client with an agent or code. This MCP package has no ticket tool. New feature suggestions and feedback use the paid [suggestion API](https://x402-list.com/api#section-25), with no reply guaranteed. Reporting incorrect data or recovering a payment never requires a paid ticket or suggestion.
+
+Use [GitHub issues](https://github.com/mcccsm/x402-list-mcp/issues) only for bugs in this MCP package. Directory requests, payments, and personal support follow the contact rule above.
 
 ## Typical workflows
 

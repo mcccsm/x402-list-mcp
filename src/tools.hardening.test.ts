@@ -178,6 +178,25 @@ test("B-14#4: search default (compact) omits assessment + description, keeps com
     assert.equal("description" in svcs[0], false, "compact must drop the long description");
     assert.equal(svcs[0].compliance_grade, "A", "compact keeps the compliance grade scalar");
     assert.equal(svcs[0].min_price_usd, 0.01);
+    // A21: an API without network_names leaves the compact item without it (never an empty guess).
+    assert.equal("network_names" in svcs[0], false);
+    assert.deepEqual(svcs[0].networks, ["BSE"]);
+  } finally {
+    restoreFetch();
+  }
+});
+
+test("A21: compact search passes network_names through beside the unchanged short labels", async () => {
+  installFetch((url) =>
+    url.pathname.endsWith("/services")
+      ? makeRes(200, servicesBodyWith([{ ...fullServiceItem(), networks: ["BSE", "SOL"], network_names: ["Base", "Solana"] }]))
+      : makeRes(404, {}),
+  );
+  try {
+    const res = await HANDLERS.x402_search_services({ status: "all", sort: "newest", verified_only: false, page: 1, per_page: 25 });
+    const svcs = res.structuredContent!.services as Record<string, unknown>[];
+    assert.deepEqual(svcs[0].networks, ["BSE", "SOL"]);
+    assert.deepEqual(svcs[0].network_names, ["Base", "Solana"]);
   } finally {
     restoreFetch();
   }

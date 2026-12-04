@@ -150,7 +150,7 @@ export async function startHttp(port: number): Promise<void> {
         created.onclose = () => {
           if (created.sessionId) transports.delete(created.sessionId);
         };
-        await buildServer().connect(created);
+        await buildServer("http").connect(created);
         transport = created;
       }
 

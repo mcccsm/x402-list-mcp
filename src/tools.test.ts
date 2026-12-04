@@ -13,7 +13,7 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { registerTools } from "./tools.js";
+import { PAYTO_CHANGES_COPY_SIGNED, PAYTO_CHANGES_UNITS_NOTE, registerTools } from "./tools.js";
 
 // ── harness: capture the registered tool handlers ────────────────────────────────
 type ToolHandler = (args: Record<string, unknown>) => Promise<{
@@ -594,4 +594,133 @@ test("x402_change_events: an API error is surfaced as a tool error, not as an em
   } finally {
     restoreFetch();
   }
+});
+
+// X30: the payout address history passes through verbatim, and its field note rides only with it.
+test("x402_get_service: passes pay_to_changes through; its note waits for the signed copy review", async () => {
+  const change = {
+    network: "eip155:8453",
+    network_caip2: "eip155:8453",
+    asset_address: "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+    // Two addresses that moved to a third: the MCP must hand both previous addresses to the agent.
+    previous_pay_tos: ["0x4DBfdd49b1C57b8fF79E7C98De85cA1f705EE3f2", "0x2222222222222222222222222222222222222222"],
+    pay_to: "0x9B1b09caD288D90b4A0AcE7cA3f67462c88B6a6d",
+    since: "2026-10-06T21:39:08.295Z",
+    applied_at: "2026-10-15T09:00:00.000Z",
+    applied_by: "monitor",
+    endpoint_count: 8,
+  };
+  for (const withHistory of [true, false]) {
+    const detail = { slug: "aa-signals", name: "AA Signals", endpoints: [], ...(withHistory ? { pay_to_changes: [change] } : {}) };
+    installFetch((url) => (url.pathname.endsWith("/services/aa-signals") ? makeRes(200, { data: detail }) : makeRes(404, {})));
+    try {
+      const res = await TOOLS.x402_get_service({ slug: "aa-signals", include_series: false });
+      const out = res.structuredContent as { service: Record<string, unknown>; units: Record<string, string> };
+      if (withHistory) {
+        assert.deepEqual(out.service.pay_to_changes, [change], 'the data passes through, signed or not');
+        assert.equal((out.service.pay_to_changes as Array<{ previous_pay_tos: string[] }>)[0].previous_pay_tos.length, 2);
+        // The note is copy (COPY-REVIEW-X30): served only once signed.
+        assert.equal(out.units.pay_to_changes, PAYTO_CHANGES_COPY_SIGNED ? PAYTO_CHANGES_UNITS_NOTE : undefined);
+      } else {
+        assert.equal(out.service.pay_to_changes, undefined);
+        assert.equal(out.units.pay_to_changes, undefined);
+      }
+    } finally {
+      restoreFetch();
+    }
+  }
+});
+
+// X30: a change applied by the monitor on one endpoint and by an admin on another reaches the agent as
+// two entries, each with its own applied_by (only 'monitor' means the 24h rule held).
+test("x402_get_service: a mixed monitor/admin change reaches the agent as two entries", async () => {
+  const base = {
+    network: "eip155:8453", network_caip2: "eip155:8453", asset_address: "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+    previous_pay_tos: ["0x4DBfdd49b1C57b8fF79E7C98De85cA1f705EE3f2"], pay_to: "0x9B1b09caD288D90b4A0AcE7cA3f67462c88B6a6d",
+    since: "2026-10-06T21:39:08.000Z", endpoint_count: 1,
+  };
+  const changes = [
+    { ...base, applied_at: "2026-10-15T11:00:00.000Z", applied_by: "admin" },
+    { ...base, applied_at: "2026-10-15T09:00:00.000Z", applied_by: "monitor" },
+  ];
+  installFetch((url) =>
+    url.pathname.endsWith("/services/mixed") ? makeRes(200, { data: { slug: "mixed", name: "Mixed", endpoints: [], pay_to_changes: changes } }) : makeRes(404, {}),
+  );
+  try {
+    const res = await TOOLS.x402_get_service({ slug: "mixed", include_series: false });
+    const out = res.structuredContent as { service: { pay_to_changes: Array<{ applied_by: string }> } };
+    assert.deepEqual(out.service.pay_to_changes.map((c) => c.applied_by), ["admin", "monitor"]);
+  } finally {
+    restoreFetch();
+  }
+});
+
+// ── x402_get_service: payout address in review (X27) ────────────────────────────────────
+// Copy signed in docs/treni-tecnici/COPY-REVIEW-X27.md: the tool description, the field note and
+// `warnings` tell the agent when the live 402 asks for another payout address than the listed one.
+
+const LISTED = "0x4DBfdd49b1C57b8fF79E7C98De85cA1f705EE3f2";
+const LIVE = "0x9B1b09caD288D90b4A0AcE7cA3f67462c88B6a6d";
+const DIVERGENCE = {
+  status: "in_review",
+  last_observed_at: "2026-10-13T14:44:03.217Z",
+  routes: [
+    {
+      network: "eip155:8453",
+      network_caip2: "eip155:8453",
+      asset_address: null,
+      listed_pay_to: LISTED,
+      observed_pay_to: LIVE,
+      observed_since: "2026-10-06T21:39:12.000Z",
+    },
+  ],
+};
+function serviceBody(divergence: Record<string, unknown> | null) {
+  const endpoint = (path: string) => ({
+    id: path,
+    method: "GET",
+    path,
+    pricing: [{ network: "eip155:8453", pay_to: LISTED }],
+    pay_to_divergence: divergence,
+  });
+  return { data: { slug: "aa-signals", endpoints: [endpoint("/v1/signal/BTC"), endpoint("/v1/signal/ETH")] } };
+}
+
+test("x402_get_service: a payout address in review is lifted into warnings, the listed pay_to untouched", async () => {
+  installFetch(() => makeRes(200, serviceBody(DIVERGENCE)));
+  try {
+    const out = (await TOOLS.x402_get_service({ slug: "aa-signals", include_series: false })).structuredContent!;
+    assert.deepEqual(out.warnings, [
+      `Payout address in review on GET /v1/signal/BTC, GET /v1/signal/ETH (eip155:8453): the live 402 asks to be paid at ${LIVE}, while the listed pay_to is ${LISTED}. First seen 2026-10-06T21:39:12.000Z and not reviewed yet, so the listing keeps the previous address until it is. Check the payTo in the 402 you receive before you sign.`,
+    ]);
+    const svc = out.service as { endpoints: { pricing: { pay_to: string }[]; pay_to_divergence: unknown }[] };
+    assert.equal(svc.endpoints[0].pricing[0].pay_to, LISTED, "the service record passes through verbatim");
+    assert.deepEqual(svc.endpoints[0].pay_to_divergence, DIVERGENCE, "the API record is passed through verbatim");
+    const units = out.units as Record<string, string>;
+    assert.match(units["endpoints.pay_to_divergence"], /^null unless the live 402 of this endpoint asks to be paid at a different address than pricing\[\]\.pay_to/);
+    assert.match(units.warnings, /^Present only when an endpoint's live 402 asks for a payout address/);
+  } finally {
+    restoreFetch();
+  }
+});
+
+test("x402_get_service: no divergence, no warnings key", async () => {
+  installFetch(() => makeRes(200, serviceBody(null)));
+  try {
+    const out = (await TOOLS.x402_get_service({ slug: "aa-signals", include_series: false })).structuredContent!;
+    assert.equal("warnings" in out, false);
+    assert.equal("warnings" in (out.units as Record<string, string>), false);
+    assert.equal(typeof (out.units as Record<string, string>)["endpoints.pay_to_divergence"], "string", "the field note is always there");
+  } finally {
+    restoreFetch();
+  }
+});
+
+test("x402_get_service: the tool description points the agent at warnings and pay_to_divergence", () => {
+  const def = DEFS.x402_get_service as unknown as { description: string };
+  assert.ok(
+    def.description.includes(
+      "and the assessment block. When the live 402 of an endpoint asks to be paid at a different address than the listed pay_to and the change is still in review, the response carries top-level warnings and endpoints[].pay_to_divergence. include_series=true",
+    ),
+  );
 });

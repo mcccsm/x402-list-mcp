@@ -22,7 +22,7 @@ import {
   postAssess,
   type ServiceListItem,
 } from "./api.js";
-import { trackTool } from "./track.js";
+import { slugOutcome, trackTool, type ClientContext, type Transport } from "./track.js";
 
 // Network input normalization.
 // The API and ServiceListItem.networks[] use ABBREVIATIONS (e.g. "BSE", "SOL"),
@@ -107,6 +107,14 @@ function describeError(e: unknown): string {
   return String(e);
 }
 
+/** Cosimo's sign-off of COPY-REVIEW-X30, the same value as src/lib/monitor/payto-history.ts (a test
+ * keeps both equal to the census boxes). Until then the history data passes through without a note. */
+export const PAYTO_CHANGES_COPY_SIGNED: boolean = true;
+
+/** X30 (COPY-REVIEW-X30, X30-10): the field note for pay_to_changes in x402_get_service. */
+export const PAYTO_CHANGES_UNITS_NOTE =
+  "payout address changes the listing applied, newest first. previous_pay_tos = every address listed before on that network and asset (usually one); pay_to = the address listed since applied_at; since = ISO 8601 of when the live 402 started asking for pay_to on that network and asset; applied_by = 'monitor' (the live 402 asked for it on every check for 24 hours from the same host) or 'admin' (applied after an admin review); endpoint_count = endpoints that changed. On-chain volume paid to previous_pay_tos stays with the service; volume paid to pay_to counts from since, and daily totals include that whole day.";
+
 // B-14#4: the compact projection for x402_search_services. Keeps the decision-useful scalars
 // (identity, price, status, uptime, response time, verification, networks, endpoint count) plus the
 // two ranking-relevant assessment scalars (compliance grade, risk level), and DROPS the long
@@ -122,6 +130,8 @@ function toCompactService(s: ServiceListItem) {
     endpoint_count: s.endpoint_count,
     min_price_usd: s.min_price_usd, // decimal USD, verbatim
     networks: s.networks,
+    // A21: full names beside the short labels, passed through only when the API serves them.
+    ...(Array.isArray(s.network_names) ? { network_names: s.network_names } : {}),
     uptime_24h: s.uptime_24h,
     avg_response_time_ms: s.avg_response_time_ms,
     base_url: s.base_url,
@@ -173,7 +183,34 @@ function buildAssessInstruction(body: unknown): string {
 const ASSESS_SIGNATURE_REJECTED_NOTE =
   "A payment_signature_b64 was supplied but the server did not settle (the signature did not verify, funds were insufficient, or the quoted price changed). Re-sign the accepts[0] option in this fresh challenge and retry.";
 
-export function registerTools(server: McpServer): void {
+// E5: who is calling, as the caller declares it (track.ts sanitizes every value). clientInfo comes
+// from this session's `initialize`; the User-Agent from the HTTP request carrying this tool call
+// (requestInfo is absent on stdio). Must never throw: a missing server/extra just yields 'unknown'.
+export function callerContext(server: McpServer, transport: Transport, extra: unknown): ClientContext {
+  let info: { name?: unknown; version?: unknown } | undefined;
+  try {
+    info = (server as { server?: { getClientVersion?: () => unknown } }).server?.getClientVersion?.() as
+      | { name?: unknown; version?: unknown }
+      | undefined;
+  } catch {
+    info = undefined;
+  }
+  let userAgent: unknown;
+  try {
+    const headers = (extra as { requestInfo?: { headers?: Record<string, unknown> } } | undefined)?.requestInfo
+      ?.headers;
+    const ua = headers?.["user-agent"];
+    userAgent = Array.isArray(ua) ? ua[0] : ua;
+  } catch {
+    userAgent = undefined;
+  }
+  return { name: info?.name, version: info?.version, transport, userAgent };
+}
+
+export function registerTools(server: McpServer, transport: Transport = "stdio"): void {
+  const track = (extra: unknown, tool: string, props: Record<string, unknown>) =>
+    trackTool(tool, props, callerContext(server, transport, extra));
+
   // -------------------------------------------------------------------------
   // 3.1 x402_search_services
   // -------------------------------------------------------------------------
@@ -259,8 +296,8 @@ export function registerTools(server: McpServer): void {
       }).strict(),
       annotations: { readOnlyHint: true, openWorldHint: true },
     },
-    async (args) => {
-      trackTool("x402_search_services", {
+    async (args, extra) => {
+      track(extra, "x402_search_services", {
         category: args.category ?? null,
         network: args.network ?? null,
         status: args.status,
@@ -289,7 +326,7 @@ export function registerTools(server: McpServer): void {
           // client-side re-assertion on purpose (decision 28/7): the API is the single authority
           // on the answer, which is also why this package publishes only after the API ships it.
           signable: args.signable,
-        });
+        }, { searchTool: "x402_search_services" });
         let services: ServiceListItem[] = resp.data;
         // Re-assert the network filter client-side: the API silently ignores an
         // unknown value, so never let an unfiltered list pass as filtered.
@@ -346,7 +383,7 @@ export function registerTools(server: McpServer): void {
     {
       title: "Get x402 service",
       description:
-        "Call this once you hold a slug and are deciding whether to commit to that service: the full record behind a directory row. Live status, uptime over 24h/7d/30d/90d, average response time, networks and settlement asset, every priced endpoint, and the assessment block. include_series=true adds 90 daily points of on-chain volume and distinct buyers. Read the units map in the response: the per-endpoint price field is atomic token units, not dollars.",
+        "Call this once you hold a slug and are deciding whether to commit to that service: the full record behind a directory row. Live status, uptime over 24h/7d/30d/90d, average response time, networks and settlement asset, every priced endpoint, and the assessment block. When the live 402 of an endpoint asks to be paid at a different address than the listed pay_to and the change is still in review, the response carries top-level warnings and endpoints[].pay_to_divergence. include_series=true adds 90 daily points of on-chain volume and distinct buyers. Read the units map in the response: the per-endpoint price field is atomic token units, not dollars.",
       // B-14#1: STRICT object - an unknown top-level key is rejected (-32602), not silently dropped.
       inputSchema: z.object({
         slug: z.string().trim().min(1).max(200).describe("Service slug, e.g. 'my-api'."),
@@ -359,13 +396,12 @@ export function registerTools(server: McpServer): void {
       }).strict(),
       annotations: { readOnlyHint: true, openWorldHint: true },
     },
-    async (args) => {
-      trackTool("x402_get_service", {
-        slug: String(args.slug).slice(0, 128),
-        include_series: args.include_series,
-      });
+    async (args, extra) => {
+      // E5: tracked in `finally`, once the catalog has said whether the slug exists.
+      let found: boolean | null = null;
       try {
         const resp = await getService(args.slug);
+        found = true;
         const units: Record<string, string> = {
           min_price_usd: "decimal US dollars (number)",
           "pricing.price_usd": "decimal US dollars (string)",
@@ -381,11 +417,25 @@ export function registerTools(server: McpServer): void {
             "AI-derived (family 10): each field is {value, confidence 0-1, source:'ai'}; value may be 'unknown' when the model could not ground it in the measured signals. An AI-derived field NEVER overrides a measured value.",
           "assessment.traction":
             "Fase 2 (family 6): on-chain settlement traction measured over this service's known payTo addresses via recognized settlers. All *_usd/count fields are a CONSERVATIVE UNDERCOUNT (unattributed settlements are not counted, never estimated up). volume_usd_30d = decimal USD over a rolling 30-day window ending when the snapshot was computed (not aligned to UTC days); tx_count_30d/unique_buyers_30d = counts over 30d; last_settlement_at = ISO 8601 of the most recent settlement; top_buyer_share_30d = 0-1 concentration of the largest buyer; top_3_buyers_share_30d = 0-1 share of the 3 largest buyers; concentrated_volume = the Concentrated volume label (true when that share is at least 0.9 with at least $10 of 30d volume and 50 settlements, false when measured and the rule is not met, null when not measured or when the top 3 share is not available yet and the volume and settlement minimums are met); trend_7d_vs_30d = last-7d daily rate over the 30d daily rate; measured_networks = canonical CAIP-2 chains that contributed. status: 'measured' = real numbers where 0 is an HONEST zero; 'no-payto'/'unmeasured-network' = null, never a fake zero; 'unresponsive' = a shared-payout member whose probe has been failing for 7 days, so its share is suppressed (null). shared_payout=true means the payTo is shared across N services; only volume_usd_30d is then attributed PRO-QUOTA (the operator-level volume over the shared address, divided across the services sharing it) - a declared convention, not an individually observed measure - while tx_count_30d and unique_buyers_30d stay WHOLE operator-level counts (never fractional), and pro_quota_share carries the cluster fraction (1/(shared_with+1)) a consumer can apply to those counts for a per-service split. top_buyer_share_30d and trend_7d_vs_30d are ratios, invariant under the split. Beyond the 30d figures the traction block carries `first_settlement_at`, all-time `volume_usd_all_time` (pro-quota on a shared payout, like the 30d volume) and `tx_count_all_time` (a whole operator-level count), the per-settlement `median_settlement_usd_30d` / `max_settlement_usd_30d` (invariant amounts, never divided), the `settled_via` facilitator list (volume first), and `shared_with_services` (the sibling listed services on a shared payout address).",
+          // X27: the payout address in review (docs/treni-tecnici/COPY-REVIEW-X27.md).
+          "endpoints.pay_to_divergence":
+            "null unless the live 402 of this endpoint asks to be paid at a different address than pricing[].pay_to and the change is still in review. pricing[].pay_to keeps the reviewed address until the change is approved. status is 'in_review'; last_observed_at is ISO 8601; each route carries network, network_caip2, asset_address, listed_pay_to (same as pricing[].pay_to), observed_pay_to (the address in the live 402) and observed_since (ISO 8601, when the live 402 first asked for it on that network and asset).",
         };
+        // X30: the note is copy (COPY-REVIEW-X30): it rides with the history field only once signed.
+        if (resp.data.pay_to_changes !== undefined && PAYTO_CHANGES_COPY_SIGNED) {
+          units.pay_to_changes = PAYTO_CHANGES_UNITS_NOTE;
+        }
         const payload: Record<string, unknown> = {
           service: resp.data, // full ServiceDetail verbatim (includes `assessment` when present)
           units,
         };
+        // X27: lifted next to `service` only when something diverges, so a clean service is unchanged.
+        const warnings = payToDivergenceWarnings(resp.data);
+        if (warnings.length > 0) {
+          payload.warnings = warnings;
+          units.warnings =
+            "Present only when an endpoint's live 402 asks for a payout address the listing has not reviewed yet: one sentence per address change, details in endpoints[].pay_to_divergence.";
+        }
         // include_series: attach the daily on-chain series (read-only passthrough). Fail-soft per
         // series - a fetch failure attaches null (never a fabricated 0), the detail still returns.
         if (args.include_series) {
@@ -405,9 +455,16 @@ export function registerTools(server: McpServer): void {
         return ok(payload);
       } catch (e) {
         if (e instanceof ApiError && e.status === 404) {
+          found = false;
           return fail(`Service '${args.slug}' not found.`);
         }
         return fail(`x402_get_service failed: ${describeError(e)}`);
+      } finally {
+        track(extra, "x402_get_service", {
+          slug: String(args.slug).slice(0, 128),
+          include_series: args.include_series,
+          ...slugOutcome(args.slug, found),
+        });
       }
     },
   );
@@ -480,8 +537,8 @@ export function registerTools(server: McpServer): void {
       }).strict(),
       annotations: { readOnlyHint: true, openWorldHint: true },
     },
-    async (args) => {
-      trackTool("x402_find_best_service", {
+    async (args, extra) => {
+      track(extra, "x402_find_best_service", {
         category: args.category ?? null,
         network: args.network ?? null,
         prefer: args.prefer,
@@ -510,7 +567,7 @@ export function registerTools(server: McpServer): void {
           prefer: args.prefer,
           limit: args.limit,
           include_facilitator_context: args.include_facilitator_context ? true : undefined,
-        });
+        }, { searchTool: "x402_find_best_service" });
 
         // Surface the server's data block unchanged (recommendations shape is identical to what the
         // tool used to build client-side), lifting meta.ranking_version so a consumer can pin the
@@ -593,13 +650,9 @@ export function registerTools(server: McpServer): void {
       }).strict(),
       annotations: { readOnlyHint: true, openWorldHint: true },
     },
-    async (args) => {
-      trackTool("x402_check_health", {
-        mode: args.slug ? "service" : "directory",
-        slug: args.slug ? String(args.slug).slice(0, 128) : null,
-        uptime_period: args.uptime_period,
-        include_services: args.slug ? null : (args.include_services ?? false),
-      });
+    async (args, extra) => {
+      // E5: tracked in `finally`, once the catalog has said whether the slug exists.
+      let found: boolean | null = null;
       try {
         if (!args.slug) {
           const resp = await getStatus();
@@ -620,6 +673,7 @@ export function registerTools(server: McpServer): void {
         }
 
         const detail = await getService(args.slug);
+        found = true;
         const s = detail.data;
         let snapshots: unknown[] = [];
         let snapshotsError: string | undefined;
@@ -645,9 +699,18 @@ export function registerTools(server: McpServer): void {
         return ok(result);
       } catch (e) {
         if (e instanceof ApiError && e.status === 404) {
+          if (args.slug) found = false;
           return fail(`Service '${args.slug}' not found.`);
         }
         return fail(`x402_check_health failed: ${describeError(e)}`);
+      } finally {
+        track(extra, "x402_check_health", {
+          mode: args.slug ? "service" : "directory",
+          slug: args.slug ? String(args.slug).slice(0, 128) : null,
+          uptime_period: args.uptime_period,
+          include_services: args.slug ? null : (args.include_services ?? false),
+          ...(args.slug ? slugOutcome(args.slug, found) : {}),
+        });
       }
     },
   );
@@ -689,8 +752,8 @@ export function registerTools(server: McpServer): void {
       }).strict(),
       annotations: { readOnlyHint: true, openWorldHint: true },
     },
-    async (args) => {
-      trackTool("x402_facilitator_volumes", {
+    async (args, extra) => {
+      track(extra, "x402_facilitator_volumes", {
         timeframe: args.timeframe,
         include_timeseries: args.include_timeseries,
         include_chains: args.include_chains,
@@ -783,8 +846,8 @@ export function registerTools(server: McpServer): void {
       }).strict(),
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
     },
-    async (args) => {
-      trackTool("x402_assess_services", {
+    async (args, extra) => {
+      track(extra, "x402_assess_services", {
         service_count: args.services.length,
         has_signature: Boolean(args.payment_signature_b64),
         has_probe: Boolean(args.probe),
@@ -889,8 +952,8 @@ export function registerTools(server: McpServer): void {
       }).strict(),
       annotations: { readOnlyHint: true, openWorldHint: true },
     },
-    async (args) => {
-      trackTool("x402_change_events", {
+    async (args, extra) => {
+      track(extra, "x402_change_events", {
         service: args.service ? String(args.service).slice(0, 128) : null,
         type: args.type ?? null,
         days: args.days ?? null,
@@ -949,5 +1012,37 @@ export function registerTools(server: McpServer): void {
         return fail(`x402_change_events failed: ${describeError(e)}`);
       }
     },
+  );
+}
+
+// X27: the API keeps pricing[].pay_to on the reviewed address while a payout change seen in the live
+// 402 waits for review, and flags the gap in endpoints[].pay_to_divergence. An agent that reads only
+// pricing[].pay_to would miss it, so x402_get_service lifts it into a top-level `warnings` list: one
+// sentence per (network, asset, listed address, live address), the endpoints it covers named once.
+// Addresses verbatim: the agent has to compare them with the 402 it receives. Exported for the tests.
+// 0x addresses compare case-insensitively (EIP-55 casing is presentation); base58 and the rest are
+// case-sensitive and kept verbatim, the same rule the server applies (src/lib/monitor/payto-review.ts).
+const hexLower = (v: string) => (/^0x[0-9a-f]+$/i.test(v) ? v.toLowerCase() : v);
+export function payToDivergenceWarnings(service: Awaited<ReturnType<typeof getService>>["data"]): string[] {
+  const groups = new Map<string, { network: string; listed: string; observed: string; since: string; endpoints: string[] }>();
+  for (const ep of service.endpoints ?? []) {
+    const d = ep.pay_to_divergence;
+    if (!d) continue;
+    const label = `${ep.method.toUpperCase()} ${ep.path}`;
+    for (const r of d.routes) {
+      const network = r.network_caip2 ?? r.network;
+      const key = [network, r.asset_address ?? "", r.listed_pay_to, r.observed_pay_to].map(hexLower).join("|");
+      const g = groups.get(key);
+      if (g) {
+        if (r.observed_since < g.since) g.since = r.observed_since;
+        if (!g.endpoints.includes(label)) g.endpoints.push(label);
+      } else {
+        groups.set(key, { network, listed: r.listed_pay_to, observed: r.observed_pay_to, since: r.observed_since, endpoints: [label] });
+      }
+    }
+  }
+  return [...groups.values()].map(
+    (g) =>
+      `Payout address in review on ${g.endpoints.join(", ")} (${g.network}): the live 402 asks to be paid at ${g.observed}, while the listed pay_to is ${g.listed}. First seen ${g.since} and not reviewed yet, so the listing keeps the previous address until it is. Check the payTo in the 402 you receive before you sign.`,
   );
 }

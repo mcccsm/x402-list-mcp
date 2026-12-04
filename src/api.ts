@@ -11,7 +11,7 @@ const PREFIX = "/api/v1";
 const DEFAULT_TIMEOUT_MS = Number(process.env.X402_LIST_TIMEOUT_MS ?? 15000);
 // version: keep in sync with package.json / server.json / SERVER_INFO in server.ts.
 // Exported so the version-sync test can assert it carries the same version as the others.
-export const USER_AGENT = "x402-list-mcp/0.5.3 (+https://x402-list.com)";
+export const USER_AGENT = "x402-list-mcp/0.6.0 (+https://x402-list.com)";
 
 export interface ApiEnvelope<T> {
   data: T;
@@ -29,10 +29,24 @@ export class ApiError extends Error {
   }
 }
 
+// D7 search register: the hosted server tells the directory which search tool a request comes from.
+// Both headers are sent ONLY when SEARCH_REGISTER_MCP_KEY is set, which is the case only on the hosted
+// container (mcp.x402-list.com), never in the npm package: the key is read at runtime, not shipped.
+// The directory trusts the tool name only together with that key, so a header anyone can type cannot
+// write into the MCP channel. No caller data is forwarded: the tool name and the key, nothing else.
+export function searchRegisterHeaders(
+  tool: string | undefined,
+  env: NodeJS.ProcessEnv = process.env,
+): Record<string, string> {
+  const key = env.SEARCH_REGISTER_MCP_KEY?.trim();
+  if (!tool || !key) return {};
+  return { "x-x402-search-tool": tool, "x-x402-search-key": key };
+}
+
 export async function apiGet<T>(
   path: string,
   query?: Record<string, string | number | boolean | undefined>,
-  opts?: { timeoutMs?: number },
+  opts?: { timeoutMs?: number; searchTool?: string },
 ): Promise<ApiEnvelope<T>> {
   const url = new URL(BASE + PREFIX + path);
   if (query) {
@@ -46,7 +60,7 @@ export async function apiGet<T>(
   try {
     res = await fetch(url, {
       method: "GET",
-      headers: { accept: "application/json", "user-agent": USER_AGENT },
+      headers: { accept: "application/json", "user-agent": USER_AGENT, ...searchRegisterHeaders(opts?.searchTool) },
       signal: ctrl.signal,
     });
   } catch (e) {
@@ -262,6 +276,7 @@ export interface ServiceListItem {
   min_price_usd: number | null; // decimal USD
   networks: string[]; // network abbreviations, e.g. ["BSE","SOL"]
   networks_caip2: string[]; // canonical CAIP-2 ids, index-aligned with networks
+  network_names?: string[]; // full names, index-aligned with networks, e.g. ["Base","Solana"]; absent on an API that predates it
   uptime_24h: number | null; // 0-100; null = not yet monitored
   avg_response_time_ms: number | null;
   last_checked_at: string | null;
@@ -299,9 +314,41 @@ export interface ServiceEndpoint {
   last_seen_at: string | null;
   min_price_usd: number | null; // decimal USD (number)
   networks: string[];
+  network_names?: string[]; // full names, index-aligned with networks; absent on an API that predates it
   pricing: PricingEntry[];
+  // Set when the live 402 asks to be paid at another address than pricing[].pay_to and the change
+  // is still in review; pricing[].pay_to keeps the reviewed address. null / absent = no divergence
+  // (absent on an API that predates the field).
+  pay_to_divergence?: PayToDivergence | null;
 }
+export interface PayToDivergence {
+  status: "in_review";
+  last_observed_at: string; // ISO 8601: last time the monitor read this change in the live 402
+  routes: Array<{
+    network: string;
+    network_caip2: string | null;
+    asset_address: string | null;
+    listed_pay_to: string; // the reviewed address, same as pricing[].pay_to on this route
+    observed_pay_to: string; // the address in the live 402, not reviewed
+    observed_since: string; // ISO 8601: first time the live 402 named it on this network and asset
+  }>;
+}
+/** X30: one payout address change the listing applied (GET /api/v1/services/:slug -> pay_to_changes). */
+export interface PayToChangeEntry {
+  network: string;
+  network_caip2: string | null;
+  asset_address: string | null;
+  previous_pay_tos: string[]; // every address listed before on that network and asset (usually one)
+  pay_to: string;
+  since: string; // ISO 8601: when the live 402 started asking for pay_to (the date of the change)
+  applied_at: string; // ISO 8601: when the listing switched to pay_to
+  applied_by: "monitor" | "admin";
+  endpoint_count: number;
+}
+
 export interface ServiceDetail {
+  /** X30: [] when the listing never changed address; absent only when the API could not read it. */
+  pay_to_changes?: PayToChangeEntry[];
   slug: string;
   name: string;
   description: string;
@@ -321,6 +368,7 @@ export interface ServiceDetail {
   total_checks: number;
   networks: string[];
   networks_caip2: string[]; // canonical CAIP-2 ids, index-aligned with networks
+  network_names?: string[]; // full names, index-aligned with networks; absent on an API that predates it
   asset: string;
   endpoints: ServiceEndpoint[];
   // Filone 2 full evidence-backed assessment; null until the service is first assessed.
@@ -418,7 +466,7 @@ export const getServices = (q: {
    * returned when the parameter is omitted. Filtered SQL-side, so meta.total follows.
    */
   signable?: boolean;
-}) => apiGet<ServiceListItem[]>("/services", q) as Promise<ServicesListResponse>;
+}, opts?: { searchTool?: string }) => apiGet<ServiceListItem[]>("/services", q, opts) as Promise<ServicesListResponse>;
 
 // GET /best - the server-side best-service recommender (T1c). x402_find_best_service is a THIN wrapper
 // over this: the two-stage relevance->quality ranking (and the include_facilitator_context merge,
@@ -445,7 +493,7 @@ export const getBest = (q: {
   prefer?: string;
   limit?: number;
   include_facilitator_context?: boolean;
-}) => apiGet<BestData>("/best", q) as Promise<BestResponse>;
+}, opts?: { searchTool?: string }) => apiGet<BestData>("/best", q, opts) as Promise<BestResponse>;
 
 export const getService = (slug: string) =>
   apiGet<ServiceDetail>(`/services/${encodeURIComponent(slug)}`);

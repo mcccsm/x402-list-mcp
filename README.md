@@ -162,6 +162,14 @@ All monetary values are decimal US dollars and are passed through verbatim. Ther
 
 Two different on-chain volume signals; do not conflate them. **Facilitator volume** (`x402_facilitator_volumes`) is the ecosystem headline, aggregated per facilitator. **Per-service traction** (the `traction` block on each service, weighed at ~10% inside `x402_find_best_service`) is settlement measured over a service's own payTo via recognized settlers - a deliberate **conservative undercount**, not an estimate: unattributed settlements are left out, never scaled up. When a payTo is shared across services (`shared_payout: true`), only settlement VOLUME is attributed pro-quota, the operator-level volume over that address divided across the services sharing it, which is a declared convention and not an individually observed measure, while transaction count and unique buyers stay whole operator-level integers; a service on a network not yet measured, or a shared-payout member whose probe has been failing, carries no traction term at all and the remaining weights are renormalized over it. Never read shared, pro-quota or unmeasured volume as one service's revenue. To ask "which facilitators have real on-chain volume", use `x402_facilitator_volumes` and read the `verification` flag.
 
+## Contact and support
+
+Start at [x402-list.com/contact](https://x402-list.com/contact) for the contact rule. The public email is info@x402-list.com. Privacy, security, listing removals without proof of ownership, incorrect data and directory disputes, existing payment recovery or refunds (include the transaction hash if available), sponsor bookings and quotes, notification opt-outs and disputes, follow-up on an existing ticket, and press or reuse agreements are free by email. You can reply to a notification to opt out or dispute it. For ticket follow-up, reply with `Ticket #N` for the same problem; no new ticket is needed.
+
+For individual help using the directory, the API, or understanding results, see [x402-list.com/support](https://x402-list.com/support). Open a paid ticket through `POST /api/v1/tickets` using a separate HTTP/x402-capable client with an agent or code. This MCP package has no ticket tool. New feature suggestions and feedback use the paid [suggestion API](https://x402-list.com/api#section-25), with no reply guaranteed. Reporting incorrect data or recovering a payment never requires a paid ticket or suggestion.
+
+Use [GitHub issues](https://github.com/mcccsm/x402-list-mcp/issues) only for bugs in this MCP package. Directory requests, payments, and personal support follow the contact rule above.
+
 ## Source
 
 Source code: [mcccsm/x402-list-mcp](https://github.com/mcccsm/x402-list-mcp). This repository mirrors the MCP package when it is published. The public REST API is documented at [x402-list.com/api](https://x402-list.com/api).
