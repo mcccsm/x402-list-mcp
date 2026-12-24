@@ -1,6 +1,8 @@
 # x402-list-mcp
 
 [![Glama MCP server](https://glama.ai/mcp/servers/mcccsm/x402-list-mcp/badges/score.svg)](https://glama.ai/mcp/servers/mcccsm/x402-list-mcp)
+[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-mcccsm-x402-list-mcp-66116b68/badge.svg)](https://www.tensorblock.co/mcp/servers/github-mcccsm-x402-list-mcp-66116b68)
+
 
 Discover x402 payment APIs, check uptime and pricing, and inspect on-chain-verified settlement volume per facilitator through MCP.
 
